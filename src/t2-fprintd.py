@@ -58,6 +58,8 @@ AUTO_SYNC_ADAPTIVE_VALUE = os.environ.get(
 ALLOWED_PAM_USERS = (LINUX_USER,)
 UNSTARTED_CLAIM_SECONDS = 5.0
 COMPLETED_CLAIM_SECONDS = 0.5
+STATUS_RETRY_ATTEMPTS = 10
+STATUS_RETRY_DELAY_SECONDS = 1.0
 DESKTOP_FEEDBACK_UNITS = frozenset(
     {
         "t2-touchid-alert.service",
@@ -258,6 +260,16 @@ class T2Backend:
             pass
 
     async def runtime_projection(self) -> t2_fprint_runtime.RuntimeProjection:
+        last_error: RuntimeError | None = None
+        for _attempt in range(STATUS_RETRY_ATTEMPTS):
+            try:
+                return await self._runtime_projection_once()
+            except RuntimeError as error:
+                last_error = error
+                await asyncio.sleep(STATUS_RETRY_DELAY_SECONDS)
+        raise last_error or RuntimeError("fprint projection collection failed")
+
+    async def _runtime_projection_once(self) -> t2_fprint_runtime.RuntimeProjection:
         command = [
             sys.executable,
             str(self.project_dir / "src/t2-touchid-fprint-status.py"),
