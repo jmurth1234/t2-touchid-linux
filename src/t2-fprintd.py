@@ -58,6 +58,8 @@ AUTO_SYNC_ADAPTIVE_VALUE = os.environ.get(
 ALLOWED_PAM_USERS = (LINUX_USER,)
 UNSTARTED_CLAIM_SECONDS = 5.0
 COMPLETED_CLAIM_SECONDS = 0.5
+STATUS_RETRY_ATTEMPTS = 10
+STATUS_RETRY_DELAY_SECONDS = 1.0
 DESKTOP_FEEDBACK_UNITS = frozenset(
     {
         "t2-touchid-alert.service",
@@ -244,6 +246,7 @@ class T2Backend:
         self.adaptive_sync_tasks: set[asyncio.Task] = set()
         self.port: int | None = None
         self.port_from_cache = False
+        self.sleep_epoch = 0
         port_file = Path(
             os.environ.get(
                 "T2_TOUCHID_PORT_FILE", "/var/lib/t2-touchid/biometric-port"
@@ -258,6 +261,16 @@ class T2Backend:
             pass
 
     async def runtime_projection(self) -> t2_fprint_runtime.RuntimeProjection:
+        last_error: RuntimeError | None = None
+        for _attempt in range(STATUS_RETRY_ATTEMPTS):
+            try:
+                return await self._runtime_projection_once()
+            except RuntimeError as error:
+                last_error = error
+                await asyncio.sleep(STATUS_RETRY_DELAY_SECONDS)
+        raise last_error or RuntimeError("fprint projection collection failed")
+
+    async def _runtime_projection_once(self) -> t2_fprint_runtime.RuntimeProjection:
         command = [
             sys.executable,
             str(self.project_dir / "src/t2-touchid-fprint-status.py"),
@@ -368,6 +381,7 @@ class T2Backend:
     ) -> tuple[str, dict]:
         if target_finger is not None and resolve_any_finger:
             raise RuntimeError("named and resolved-any matching conflict")
+        epoch = self.sleep_epoch
         port = await self.discover()
         await self.notify_finger_requested()
         try:
@@ -375,7 +389,7 @@ class T2Backend:
                 port, target_finger, resolve_any_finger
             )
         except RuntimeError:
-            if not self.port_from_cache:
+            if self.sleep_epoch != epoch or not self.port_from_cache:
                 raise
             # A cached service endpoint may disappear after bridgeOS restarts.
             # Rediscover once; never turn a valid negative match into a retry.
@@ -554,6 +568,8 @@ class FprintDevice(ServiceInterface):
         self.enrolled_fingers: tuple[str, ...] = (ENROLLED_FINGER,)
         self.finger_present = False
         self.finger_needed = False
+        self.awake = asyncio.Event()
+        self.awake.set()
 
     @staticmethod
     def _consume_signal_send(result: object) -> None:
@@ -850,10 +866,31 @@ class FprintDevice(ServiceInterface):
         self._require_claim_owner()
         await self._stop_verification(require_running=True)
 
+    async def sleep_changed(self, sleeping: bool) -> None:
+        self.backend.sleep_epoch += 1
+        if sleeping:
+            self.awake.clear()
+        await self.backend.cancel()
+        if not sleeping:
+            self.awake.set()
+
     async def _run_verification(self, requested_finger: str) -> None:
         current_task = asyncio.current_task()
         try:
-            verdict, result = await self.backend.verify_fprint(requested_finger)
+            while True:
+                await self.awake.wait()
+                epoch = self.backend.sleep_epoch
+                try:
+                    verdict, result = await self.backend.verify_fprint(
+                        requested_finger
+                    )
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    if self.backend.sleep_epoch == epoch:
+                        raise
+                    await asyncio.sleep(1)
             if requested_finger == "any" and verdict == "verify-match":
                 if "resolved_any_match_gate" in result:
                     selected = resolved_any_finger_from_result(result)
@@ -1398,9 +1435,44 @@ async def main_async(args: argparse.Namespace) -> None:
     bus.add_message_handler(legacy_introspection_handler)
     bus.add_message_handler(legacy_property_handler)
     bus.add_message_handler(sender_departure_handler)
+
+    def sleep_handler(message: Message):
+        if (
+            message.message_type == MessageType.SIGNAL
+            and message.path == "/org/freedesktop/login1"
+            and message.interface == "org.freedesktop.login1.Manager"
+            and message.member == "PrepareForSleep"
+            and len(message.body) == 1
+            and isinstance(message.body[0], bool)
+        ):
+            asyncio.create_task(device.sleep_changed(message.body[0]))
+        return False
+
+    bus.add_message_handler(sleep_handler)
     bus.export(MANAGER_PATH, FprintManager())
     bus.export(DEVICE_PATH, device)
     await bus.request_name(BUS_NAME)
+    try:
+        reply = await bus.call(
+            Message(
+                destination="org.freedesktop.DBus",
+                path="/org/freedesktop/DBus",
+                interface="org.freedesktop.DBus",
+                member="AddMatch",
+                signature="s",
+                body=[
+                    "type='signal',sender='org.freedesktop.login1',"
+                    "path='/org/freedesktop/login1',"
+                    "interface='org.freedesktop.login1.Manager',"
+                    "member='PrepareForSleep'"
+                ],
+            )
+        )
+        if reply is not None and reply.message_type == MessageType.ERROR:
+            raise RuntimeError(str(reply.body))
+        print("suspend watch active", flush=True)
+    except Exception as error:
+        print(f"suspend watch unavailable: {error}", flush=True)
     await asyncio.get_running_loop().create_future()
 
 
